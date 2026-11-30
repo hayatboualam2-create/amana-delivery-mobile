@@ -5,17 +5,38 @@ import {
   TouchableOpacity,
   StyleSheet,
   ActivityIndicator,
-  Image,
-  StatusBar,
   Platform,
+  Alert,
+  Dimensions,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
+import { CameraView, useCameraPermissions } from 'expo-camera';
 import LoginScreen from './screens/LoginScreen';
+import ColisLivresScreen from './screens/ColisLivresScreen';
+import ScanLivraisonScreen from './screens/ScanLivraisonScreen';
+import HistoriqueScreen from './screens/HistoriqueScreen';
+import ProfilFacteurScreen from './screens/ProfilFacteurScreen';
+
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+
+const TABS = [
+  { key: 'livres', label: 'Livrés <24h', icon: 'time-outline', activeIcon: 'time' },
+  { key: 'scan', label: 'Scan', icon: 'qr-code-outline', activeIcon: 'qr-code' },
+  { key: 'historique', label: 'Historique', icon: 'archive-outline', activeIcon: 'archive' },
+  { key: 'profil', label: 'Profil', icon: 'person-outline', activeIcon: 'person' },
+];
 
 export default function App() {
   const [facteur, setFacteur] = useState(null);
   const [checkingSession, setCheckingSession] = useState(true);
+  const [activeTab, setActiveTab] = useState('scan');
+
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scannedCallback, setScannedCallback] = useState(null);
+  const [scannedLocked, setScannedLocked] = useState(false);
+
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
   useEffect(() => {
     async function loadSession() {
@@ -37,9 +58,50 @@ export default function App() {
   async function handleLogout() {
     try {
       await AsyncStorage.removeItem('facteur_session');
+      setScannerOpen(false);
       setFacteur(null);
+      setActiveTab('scan');
     } catch (err) {
       console.error('Erreur déconnexion :', err);
+    }
+  }
+
+  async function ouvrirScannerGlobal(onCodeDetected) {
+    let granted = cameraPermission?.granted;
+    if (!granted) {
+      const res = await requestCameraPermission();
+      granted = res.granted;
+    }
+
+    if (!granted) {
+      Alert.alert(
+        'Permission caméra requise',
+        'Autorisez l’accès à la caméra pour scanner le QR code.'
+      );
+      return;
+    }
+
+    setScannedLocked(false);
+    setScannedCallback(() => onCodeDetected);
+    setScannerOpen(true);
+  }
+
+  function fermerScanner() {
+    setScannedLocked(true);
+    setScannerOpen(false);
+  }
+
+  function handleBarcodeDetected({ data }) {
+    if (!scannerOpen || scannedLocked) return;
+    const code = String(data || '').trim();
+    if (!code) return;
+
+    setScannedLocked(true);
+    setScannerOpen(false);
+    const cb = scannedCallback;
+    setScannedCallback(null);
+    if (cb) {
+      cb(code);
     }
   }
 
@@ -53,68 +115,89 @@ export default function App() {
   }
 
   if (!facteur) {
-    return <LoginScreen onLoginSuccess={(loggedFacteur) => setFacteur(loggedFacteur)} />;
+    return (
+      <LoginScreen
+        onLoginSuccess={(loggedFacteur) => {
+          setFacteur(loggedFacteur);
+          setActiveTab('scan');
+        }}
+      />
+    );
   }
-
-  const fullName =
-    [facteur.prenom, facteur.nom].filter(Boolean).join(' ') ||
-    facteur.nom_complet ||
-    'Facteur Amana';
 
   return (
     <View style={styles.screen}>
-      <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" />
-
-      {/* En-tête avec logo Amana */}
-      <View style={styles.topCard}>
-        <Image
-          source={require('./assets/amanadeliv.jpg')}
-          style={styles.logoImage}
-          resizeMode="contain"
-        />
-        <View style={styles.badge}>
-          <Ionicons name="checkmark-circle" size={14} color="#E56723" />
-          <Text style={styles.badgeText}>SESSION ACTIVE • TOURNÉE PRÊTE</Text>
-        </View>
+      <View style={styles.content}>
+        {activeTab === 'livres' && <ColisLivresScreen facteur={facteur} />}
+        {activeTab === 'scan' && (
+          <ScanLivraisonScreen
+            facteur={facteur}
+            onRequestScan={ouvrirScannerGlobal}
+          />
+        )}
+        {activeTab === 'historique' && <HistoriqueScreen facteur={facteur} />}
+        {activeTab === 'profil' && (
+          <ProfilFacteurScreen facteur={facteur} onLogout={handleLogout} />
+        )}
       </View>
 
-      {/* Carte Bienvenue & Infos Facteur */}
-      <View style={styles.welcomeCard}>
-        <Text style={styles.welcomeLabel}>Bienvenue,</Text>
-        <Text style={styles.welcomeName}>{fullName}</Text>
+      {!scannerOpen && (
+        <View style={styles.tabBar}>
+          {TABS.map((tab) => {
+            const isActive = activeTab === tab.key;
+            return (
+              <TouchableOpacity
+                key={tab.key}
+                style={styles.tabItem}
+                onPress={() => setActiveTab(tab.key)}
+                activeOpacity={0.8}
+              >
+                <Ionicons
+                  name={isActive ? tab.activeIcon : tab.icon}
+                  size={21}
+                  color={isActive ? '#E56723' : '#64748B'}
+                />
+                <Text style={[styles.tabLabel, isActive && styles.tabLabelActive]}>
+                  {tab.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      )}
 
-        <View style={styles.infoBox}>
-          <View style={styles.infoRow}>
-            <View style={styles.infoLeft}>
-              <Ionicons name="id-card-outline" size={18} color="#26297D" />
-              <Text style={styles.infoLabel}>Matricule</Text>
+      {scannerOpen && cameraPermission?.granted && (
+        <View style={styles.scannerFullScreen}>
+          <CameraView
+            style={StyleSheet.absoluteFillObject}
+            facing="back"
+            barcodeScannerSettings={{
+              barcodeTypes: ['qr', 'code128', 'code39', 'ean13', 'ean8'],
+            }}
+            onBarcodeScanned={scannedLocked ? undefined : handleBarcodeDetected}
+          />
+
+          <View style={styles.scannerOverlay} pointerEvents="box-none">
+            <Text style={styles.scannerTitle}>Scanner le QR code du colis</Text>
+
+            <View style={styles.centerBlock}>
+              <View style={styles.scannerFrame} />
+              <Text style={styles.scannerHint}>
+                Placez le code QR ou code-barres dans le cadre
+              </Text>
             </View>
-            <Text style={styles.infoValue}>{facteur.matricule}</Text>
-          </View>
 
-          <View style={styles.divider} />
-
-          <View style={styles.infoRow}>
-            <View style={styles.infoLeft}>
-              <Ionicons name="phone-portrait-outline" size={18} color="#26297D" />
-              <Text style={styles.infoLabel}>Appareil lié</Text>
-            </View>
-            <Text style={styles.infoValueMono} numberOfLines={1}>
-              {facteur.device_id || 'Non renseigné'}
-            </Text>
+            <TouchableOpacity
+              style={styles.closeScannerBtn}
+              onPress={fermerScanner}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="close" size={20} color="#FFFFFF" />
+              <Text style={styles.closeScannerText}>Fermer la caméra</Text>
+            </TouchableOpacity>
           </View>
         </View>
-
-        {/* Bouton Se déconnecter */}
-        <TouchableOpacity
-          style={styles.logoutButton}
-          onPress={handleLogout}
-          activeOpacity={0.85}
-        >
-          <Ionicons name="log-out-outline" size={19} color="#FFFFFF" />
-          <Text style={styles.logoutButtonText}>Se déconnecter</Text>
-        </TouchableOpacity>
-      </View>
+      )}
     </View>
   );
 }
@@ -123,10 +206,9 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: '#F4F6FA',
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-    paddingTop: Platform.OS === 'android' ? 36 : 48,
-    paddingBottom: 28,
+  },
+  content: {
+    flex: 1,
   },
   loadingContainer: {
     flex: 1,
@@ -140,120 +222,94 @@ const styles = StyleSheet.create({
     color: '#475569',
     fontWeight: '500',
   },
-  topCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 22,
-    paddingVertical: 18,
-    paddingHorizontal: 20,
-    alignItems: 'center',
-    marginBottom: 16,
-    shadowColor: '#0F172A',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.06,
-    shadowRadius: 14,
-    elevation: 4,
-  },
-  logoImage: {
-    width: '82%',
-    height: 76,
-  },
-  badge: {
+  tabBar: {
     flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 8,
-    backgroundColor: '#FFF7ED',
-    borderWidth: 1,
-    borderColor: '#FED7AA',
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-    borderRadius: 999,
+    backgroundColor: '#FFFFFF',
+    borderTopWidth: 1,
+    borderTopColor: '#E2E8F0',
+    paddingTop: 8,
+    paddingBottom: Platform.OS === 'android' ? 10 : 20,
   },
-  badgeText: {
+  tabItem: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  tabLabel: {
     fontSize: 11,
-    fontWeight: '700',
-    color: '#E56723',
-    marginLeft: 6,
-    letterSpacing: 0.5,
-  },
-  welcomeCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 22,
-    padding: 24,
-    shadowColor: '#0F172A',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.08,
-    shadowRadius: 20,
-    elevation: 6,
-  },
-  welcomeLabel: {
-    fontSize: 15,
+    fontWeight: '600',
     color: '#64748B',
-    fontWeight: '500',
   },
-  welcomeName: {
-    fontSize: 25,
-    fontWeight: '800',
-    color: '#26297D',
-    marginTop: 2,
-    marginBottom: 20,
-  },
-  infoBox: {
-    backgroundColor: '#F8FAFC',
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    padding: 14,
-    marginBottom: 22,
-  },
-  infoRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 4,
-  },
-  infoLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  infoLabel: {
-    fontSize: 14,
-    color: '#334155',
-    fontWeight: '600',
-    marginLeft: 8,
-  },
-  infoValue: {
-    fontSize: 14,
+  tabLabelActive: {
+    color: '#E56723',
     fontWeight: '700',
-    color: '#0F172A',
   },
-  infoValueMono: {
-    maxWidth: 155,
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#475569',
+  scannerFullScreen: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    width: SCREEN_WIDTH,
+    height: SCREEN_HEIGHT,
+    backgroundColor: '#000000',
+    zIndex: 999,
+    elevation: 999,
   },
-  divider: {
-    height: 1,
-    backgroundColor: '#E2E8F0',
-    marginVertical: 10,
-  },
-  logoutButton: {
-    flexDirection: 'row',
-    backgroundColor: '#E56723',
-    height: 50,
-    borderRadius: 12,
+  scannerOverlay: {
+    flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    shadowColor: '#E56723',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
-    elevation: 4,
+    paddingHorizontal: 24,
   },
-  logoutButtonText: {
+  scannerTitle: {
+    position: 'absolute',
+    top: 60,
     color: '#FFFFFF',
-    fontSize: 15,
+    fontSize: 18,
+    fontWeight: '800',
+    textAlign: 'center',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 10,
+  },
+  centerBlock: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 20,
+    marginTop: -30,
+  },
+  scannerFrame: {
+    width: 240,
+    height: 240,
+    borderWidth: 2.5,
+    borderColor: '#E56723',
+    borderRadius: 20,
+    backgroundColor: 'transparent',
+  },
+  scannerHint: {
+    color: '#F8FAFC',
+    fontSize: 13,
+    textAlign: 'center',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 10,
+  },
+  closeScannerBtn: {
+    position: 'absolute',
+    bottom: 50,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#26297D',
+    paddingHorizontal: 18,
+    paddingVertical: 12,
+    borderRadius: 12,
+  },
+  closeScannerText: {
+    color: '#FFFFFF',
     fontWeight: '700',
-    marginLeft: 8,
+    fontSize: 14,
   },
 });
