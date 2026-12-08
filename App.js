@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -10,19 +10,27 @@ import {
   Dimensions,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import NetInfo from '@react-native-community/netinfo';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { supabase } from './supabase';
+import {
+  getPendingLivraisons,
+  sauvegarderColisEnCache,
+  synchroniserLivraisonsEnAttente,
+} from './utils/offlineSync';
+
 import LoginScreen from './screens/LoginScreen';
+import HistoriqueScreen from './screens/HistoriqueScreen';
 import ColisLivresScreen from './screens/ColisLivresScreen';
 import ScanLivraisonScreen from './screens/ScanLivraisonScreen';
-import HistoriqueScreen from './screens/HistoriqueScreen';
 import ProfilFacteurScreen from './screens/ProfilFacteurScreen';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 const TABS = [
-  { key: 'livres', label: 'Livrés <24h', icon: 'time-outline', activeIcon: 'time' },
   { key: 'scan', label: 'Scan', icon: 'qr-code-outline', activeIcon: 'qr-code' },
+  { key: 'livres', label: 'Livrés <24h', icon: 'time-outline', activeIcon: 'time' },
   { key: 'historique', label: 'Historique', icon: 'archive-outline', activeIcon: 'archive' },
   { key: 'profil', label: 'Profil', icon: 'person-outline', activeIcon: 'person' },
 ];
@@ -32,11 +40,55 @@ export default function App() {
   const [checkingSession, setCheckingSession] = useState(true);
   const [activeTab, setActiveTab] = useState('scan');
 
+  const [isOnline, setIsOnline] = useState(true);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [syncing, setSyncing] = useState(false);
+
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannedCallback, setScannedCallback] = useState(null);
   const [scannedLocked, setScannedLocked] = useState(false);
 
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+
+  const rafraichirCompteurPending = useCallback(async () => {
+    const list = await getPendingLivraisons();
+    setPendingCount(list.length);
+  }, []);
+
+  const prechargerCacheColis = useCallback(async () => {
+    try {
+      const { data, error } = await supabase
+        .from('colis')
+        .select('*')
+        .neq('statut', 'Livré')
+        .limit(200);
+
+      if (!error && Array.isArray(data)) {
+        await sauvegarderColisEnCache(data);
+      }
+    } catch {
+      // Ignorer si hors-ligne
+    }
+  }, []);
+
+  const lancerSynchronisation = useCallback(
+    async (afficherAlerte = false) => {
+      setSyncing(true);
+      try {
+        const res = await synchroniserLivraisonsEnAttente();
+        await rafraichirCompteurPending();
+        if (afficherAlerte && res.syncedCount > 0) {
+          Alert.alert(
+            'Synchronisation réussie',
+            `${res.syncedCount} livraison(s) hors-ligne ont été synchronisées avec le serveur.`
+          );
+        }
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [rafraichirCompteurPending]
+  );
 
   useEffect(() => {
     async function loadSession() {
@@ -53,7 +105,24 @@ export default function App() {
     }
 
     loadSession();
-  }, []);
+    rafraichirCompteurPending();
+  }, [rafraichirCompteurPending]);
+
+  useEffect(() => {
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      const connected = Boolean(
+        state.isConnected && state.isInternetReachable !== false
+      );
+      setIsOnline(connected);
+
+      if (connected && facteur) {
+        lancerSynchronisation(false);
+        prechargerCacheColis();
+      }
+    });
+
+    return () => unsubscribe();
+  }, [facteur, lancerSynchronisation, prechargerCacheColis]);
 
   async function handleLogout() {
     try {
@@ -127,12 +196,47 @@ export default function App() {
 
   return (
     <View style={styles.screen}>
+      {(!isOnline || pendingCount > 0) && (
+        <View
+          style={[
+            styles.networkBanner,
+            !isOnline ? styles.offlineBanner : styles.pendingBanner,
+          ]}
+        >
+          <Ionicons
+            name={!isOnline ? 'cloud-offline-outline' : 'sync-outline'}
+            size={16}
+            color="#FFFFFF"
+          />
+          <Text style={styles.networkBannerText}>
+            {!isOnline
+              ? `Mode hors-ligne actif${
+                  pendingCount > 0 ? ` · ${pendingCount} en attente` : ''
+                }`
+              : `${pendingCount} livraison(s) à synchroniser`}
+          </Text>
+          {isOnline && pendingCount > 0 && (
+            <TouchableOpacity
+              onPress={() => lancerSynchronisation(true)}
+              disabled={syncing}
+              style={styles.syncNowBtn}
+            >
+              <Text style={styles.syncNowText}>
+                {syncing ? 'Envoi...' : 'Synchroniser'}
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
       <View style={styles.content}>
         {activeTab === 'livres' && <ColisLivresScreen facteur={facteur} />}
         {activeTab === 'scan' && (
           <ScanLivraisonScreen
             facteur={facteur}
             onRequestScan={ouvrirScannerGlobal}
+            isOnline={isOnline}
+            onOfflineSaved={rafraichirCompteurPending}
           />
         )}
         {activeTab === 'historique' && <HistoriqueScreen facteur={facteur} />}
@@ -221,6 +325,37 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#475569',
     fontWeight: '500',
+  },
+  networkBanner: {
+    paddingTop: Platform.OS === 'android' ? 30 : 46,
+    paddingBottom: 8,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  offlineBanner: {
+    backgroundColor: '#B45309',
+  },
+  pendingBanner: {
+    backgroundColor: '#26297D',
+  },
+  networkBannerText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  syncNowBtn: {
+    backgroundColor: '#E56723',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  syncNowText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
   },
   tabBar: {
     flexDirection: 'row',

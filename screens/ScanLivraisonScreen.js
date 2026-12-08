@@ -18,11 +18,21 @@ import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import { decode } from 'base64-arraybuffer';
 import { supabase } from '../supabase';
+import {
+  ajouterLivraisonHorsLigne,
+  rechercherColisEnCache,
+  sauvegarderColisEnCache,
+} from '../utils/offlineSync';
 
 const BUCKET_NAME = 'preuves-photos';
 const MAX_PHOTOS = 3;
 
-export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
+export default function ScanLivraisonScreen({
+  facteur,
+  onRequestScan,
+  isOnline = true,
+  onOfflineSaved,
+}) {
   const [codeEnvoi, setCodeEnvoi] = useState('');
   const [codeSecret, setCodeSecret] = useState('');
   const [photoUris, setPhotoUris] = useState([]);
@@ -69,40 +79,50 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
     setColisTrouve(null);
 
     try {
-      let { data, error } = await supabase
-        .from('colis')
-        .select('*')
-        .ilike('code_envoi', cleanCode)
-        .maybeSingle();
+      let data = null;
 
-      if (error) {
-        Alert.alert('Erreur Supabase', error.message);
-        return;
+      if (isOnline) {
+        const res = await supabase
+          .from('colis')
+          .select('*')
+          .ilike('code_envoi', cleanCode)
+          .maybeSingle();
+
+        if (!res.error) {
+          data = res.data;
+        }
+
+        if (!data) {
+          const matchId =
+            cleanCode.match(/\/colis\/(\d+)\/?$/i) || cleanCode.match(/^(\d+)$/);
+          if (matchId && matchId[1]) {
+            const resById = await supabase
+              .from('colis')
+              .select('*')
+              .eq('colis_id', Number(matchId[1]))
+              .maybeSingle();
+
+            if (!resById.error) {
+              data = resById.data;
+            }
+          }
+        }
+
+        if (data) {
+          await sauvegarderColisEnCache([data]);
+        }
       }
 
       if (!data) {
-        const matchId =
-          cleanCode.match(/\/colis\/(\d+)\/?$/i) || cleanCode.match(/^(\d+)$/);
-        if (matchId && matchId[1]) {
-          const extractedId = Number(matchId[1]);
-          const resById = await supabase
-            .from('colis')
-            .select('*')
-            .eq('colis_id', extractedId)
-            .maybeSingle();
-
-          if (resById.error) {
-            Alert.alert('Erreur Supabase', resById.error.message);
-            return;
-          }
-          data = resById.data;
-        }
+        data = await rechercherColisEnCache(cleanCode);
       }
 
       if (!data) {
         Alert.alert(
           'Colis introuvable',
-          `Aucun colis trouvé avec le code "${cleanCode}".`
+          isOnline
+            ? `Aucun colis trouvé avec le code "${cleanCode}".`
+            : `Mode hors-ligne : colis "${cleanCode}" non présent dans le cache local.`
         );
         return;
       }
@@ -112,10 +132,18 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
       setPhotoUris([]);
       setColisTrouve(data);
     } catch (err) {
-      Alert.alert(
-        'Erreur',
-        err?.message || 'Impossible de rechercher le colis.'
-      );
+      const cached = await rechercherColisEnCache(cleanCode);
+      if (cached) {
+        setCodeEnvoi(cached.code_envoi || cleanCode);
+        setCodeSecret('');
+        setPhotoUris([]);
+        setColisTrouve(cached);
+      } else {
+        Alert.alert(
+          'Erreur',
+          err?.message || 'Impossible de rechercher le colis.'
+        );
+      }
     } finally {
       setSearching(false);
     }
@@ -268,7 +296,7 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
     if (livreParMemeFacteur) {
       Alert.alert(
         'Déjà livré par vous',
-        'Ce colis est déjà livré. Vous pouvez modifier ses photos depuis « Livrés <24h ».'
+        'Ce colis est déjà livré. Vous pouvez ajouter ou modifier ses photos depuis « Livrés <24h ».'
       );
       return;
     }
@@ -294,31 +322,58 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
       return;
     }
 
-    if (photoUris.length === 0) {
-      Alert.alert(
-        'Photo de preuve requise',
-        'Prenez au moins une photo de preuve (jusqu’à 3 maximum) avec la caméra avant de valider la livraison.'
-      );
-      return;
-    }
-
     setSubmitting(true);
+    const now = new Date();
+    const limite24h = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const activeFacteurId =
+      facteur?.facteur_id ?? facteur?.id ?? colisTrouve.facteur_id;
+
+    const enregistrerEnLocal = async () => {
+      await ajouterLivraisonHorsLigne({
+        colis_id: colisTrouve.colis_id,
+        code_envoi: colisTrouve.code_envoi,
+        facteur_id: activeFacteurId,
+        date_livraison: now.toISOString(),
+        date_limite_modification: limite24h.toISOString(),
+        photo_uris: photoUris,
+        colis_snapshot: colisTrouve,
+      });
+
+      if (onOfflineSaved) await onOfflineSaved();
+
+      Alert.alert(
+        'Livraison enregistrée hors-ligne',
+        `Le colis ${colisTrouve.code_envoi} est tracé comme livré à ${now.toLocaleTimeString(
+          'fr-FR',
+          { hour: '2-digit', minute: '2-digit' }
+        )}. Il sera synchronisé automatiquement dès le retour d'Internet.`
+      );
+
+      setCodeEnvoi('');
+      setCodeSecret('');
+      setPhotoUris([]);
+      setColisTrouve(null);
+    };
 
     try {
-      setUploadingPhoto(true);
-      const uploadedUrls = [];
-      for (let i = 0; i < photoUris.length; i++) {
-        const publicPhotoUrl = await uploaderPhotoVersStorage(
-          photoUris[i],
-          colisTrouve.code_envoi,
-          i + 1
-        );
-        uploadedUrls.push(publicPhotoUrl);
+      if (!isOnline) {
+        await enregistrerEnLocal();
+        return;
       }
-      setUploadingPhoto(false);
 
-      const now = new Date();
-      const limite24h = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      const uploadedUrls = [];
+      if (photoUris.length > 0) {
+        setUploadingPhoto(true);
+        for (let i = 0; i < photoUris.length; i++) {
+          const publicPhotoUrl = await uploaderPhotoVersStorage(
+            photoUris[i],
+            colisTrouve.code_envoi,
+            i + 1
+          );
+          uploadedUrls.push(publicPhotoUrl);
+        }
+        setUploadingPhoto(false);
+      }
 
       const { data: preuveData, error: preuveError } = await supabase
         .from('preuves_livraison')
@@ -331,10 +386,7 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
         .select()
         .single();
 
-      if (preuveError) {
-        Alert.alert('Erreur preuve', preuveError.message);
-        return;
-      }
+      if (preuveError) throw preuveError;
 
       if (preuveData?.preuve_id && uploadedUrls.length > 0) {
         const rowsToInsert = uploadedUrls.map((publicPhotoUrl) => ({
@@ -347,37 +399,35 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
           .from('photos_preuve')
           .insert(rowsToInsert);
 
-        if (photoError) {
-          Alert.alert('Erreur photo preuve', photoError.message);
-          return;
-        }
+        if (photoError) throw photoError;
       }
 
       const { error: colisError } = await supabase
         .from('colis')
         .update({
           statut: 'Livré',
-          facteur_id:
-            facteur?.facteur_id ?? facteur?.id ?? colisTrouve.facteur_id,
+          facteur_id: activeFacteurId,
         })
         .eq('colis_id', colisTrouve.colis_id);
 
-      if (colisError) {
-        Alert.alert('Erreur mise à jour colis', colisError.message);
-        return;
-      }
+      if (colisError) throw colisError;
+
+      const resumePhotos =
+        uploadedUrls.length > 0
+          ? `avec ${uploadedUrls.length} photo(s) de preuve`
+          : 'sans photo (ajout possible pendant 24h dans « Livrés <24h »)';
 
       Alert.alert(
         'Livraison validée',
-        `Le colis ${colisTrouve.code_envoi} est marqué comme livré avec ${uploadedUrls.length} photo(s) de preuve. Modification possible pendant 24h.`
+        `Le colis ${colisTrouve.code_envoi} est marqué comme livré ${resumePhotos}.`
       );
 
       setCodeEnvoi('');
       setCodeSecret('');
       setPhotoUris([]);
       setColisTrouve(null);
-    } catch (err) {
-      Alert.alert('Erreur', err?.message || 'Erreur lors de la validation.');
+    } catch {
+      await enregistrerEnLocal();
     } finally {
       setUploadingPhoto(false);
       setSubmitting(false);
@@ -402,8 +452,8 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
             </View>
             <Text style={styles.title}>Scan &amp; Validation Livraison</Text>
             <Text style={styles.subtitle}>
-              Scannez le QR du colis, vérifiez le code client et prenez
-              jusqu’à 3 photos de preuve.
+              Scannez le QR du colis, vérifiez le code client et ajoutez
+              jusqu’à 3 photos (optionnel, modifiables sous 24h).
             </Text>
           </View>
 
@@ -457,8 +507,8 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
                 </Text>
                 {livreParMemeFacteur && (
                   <Text style={styles.alreadyDeliveredNote}>
-                    Déjà livré par vous : code confidentiel non requis. Modifiez
-                    les photos dans « Livrés &lt;24h ».
+                    Déjà livré par vous : code confidentiel non requis. Ajoutez ou
+                    modifiez les photos dans « Livrés &lt;24h ».
                   </Text>
                 )}
               </View>
@@ -482,12 +532,13 @@ export default function ScanLivraisonScreen({ facteur, onRequestScan }) {
                 )}
                 {codeSecretValide && (
                   <Text style={styles.validHelper}>
-                    Code confidentiel vérifié — prise de photo débloquée.
+                    Code confidentiel vérifié — vous pouvez valider ou ajouter
+                    des photos.
                   </Text>
                 )}
 
                 <Text style={styles.label}>
-                  3. Photos de preuve de livraison ({photoUris.length}/{MAX_PHOTOS})
+                  3. Photos de preuve (optionnel, {photoUris.length}/{MAX_PHOTOS})
                 </Text>
                 <TouchableOpacity
                   style={[
