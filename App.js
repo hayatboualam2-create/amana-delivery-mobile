@@ -95,7 +95,11 @@ export default function App() {
       try {
         const savedSession = await AsyncStorage.getItem('facteur_session');
         if (savedSession) {
-          setFacteur(JSON.parse(savedSession));
+          const parsed = JSON.parse(savedSession);
+          setFacteur(parsed);
+          if (parsed?.must_change_password) {
+            setActiveTab('profil');
+          }
         }
       } catch (err) {
         console.error('Erreur chargement session :', err);
@@ -126,6 +130,15 @@ export default function App() {
 
   async function handleLogout() {
     try {
+      const pending = await getPendingLivraisons();
+      if (pending.length > 0) {
+        Alert.alert(
+          'Synchronisation requise',
+          `Vous avez ${pending.length} livraison(s) hors-ligne non envoyée(s). Connectez-vous à Internet et synchronisez avant de vous déconnecter.`
+        );
+        return;
+      }
+
       await AsyncStorage.removeItem('facteur_session');
       setScannerOpen(false);
       setFacteur(null);
@@ -188,7 +201,10 @@ export default function App() {
       <LoginScreen
         onLoginSuccess={(loggedFacteur) => {
           setFacteur(loggedFacteur);
-          setActiveTab('scan');
+          setActiveTab(loggedFacteur?.must_change_password ? 'profil' : 'scan');
+          if (isOnline) {
+            prechargerCacheColis();
+          }
         }}
       />
     );
@@ -230,7 +246,12 @@ export default function App() {
       )}
 
       <View style={styles.content}>
-        {activeTab === 'livres' && <ColisLivresScreen facteur={facteur} />}
+        {activeTab === 'livres' && (
+          <ColisLivresScreen
+            facteur={facteur}
+            onOfflineUpdated={rafraichirCompteurPending}
+          />
+        )}
         {activeTab === 'scan' && (
           <ScanLivraisonScreen
             facteur={facteur}
@@ -241,7 +262,11 @@ export default function App() {
         )}
         {activeTab === 'historique' && <HistoriqueScreen facteur={facteur} />}
         {activeTab === 'profil' && (
-          <ProfilFacteurScreen facteur={facteur} onLogout={handleLogout} />
+          <ProfilFacteurScreen
+            facteur={facteur}
+            onLogout={handleLogout}
+            onFacteurUpdated={setFacteur}
+          />
         )}
       </View>
 

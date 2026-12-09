@@ -24,6 +24,7 @@ export default function LoginScreen({ onLoginSuccess }) {
   const [showPassword, setShowPassword] = useState(false);
   const [focusedField, setFocusedField] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
 
   // Récupère l'identifiant unique du téléphone
   async function getDeviceId() {
@@ -37,6 +38,101 @@ export default function LoginScreen({ onLoginSuccess }) {
     }
 
     return 'unknown-device';
+  }
+
+  async function triggerPasswordReset(cleanMatricule) {
+    setResetLoading(true);
+    try {
+      const currentDeviceId = await getDeviceId();
+
+      const { data: checkData, error: checkError } = await supabase.rpc(
+        'demander_reset_mot_de_passe',
+        {
+          p_matricule: cleanMatricule,
+          p_device_id: currentDeviceId,
+        }
+      );
+
+      if (checkError) {
+        Alert.alert('Erreur', checkError.message);
+        return;
+      }
+
+      if (!checkData || !checkData.ok || !checkData.facteur_id) {
+        Alert.alert(
+          'Réinitialisation impossible',
+          checkData?.message ||
+            'Vérifiez votre matricule ou contactez votre agence.'
+        );
+        return;
+      }
+
+      const { data: fnData, error: fnError } = await supabase.functions.invoke(
+        'notifier-facteur',
+        {
+          body: {
+            facteur_id: checkData.facteur_id,
+            mode: 'reset',
+          },
+        }
+      );
+
+      if (fnError || !fnData?.ok) {
+        Alert.alert(
+          'Erreur d’envoi',
+          fnData?.error ||
+            fnError?.message ||
+            'Impossible d’envoyer l’e-mail de réinitialisation.'
+        );
+        return;
+      }
+
+      Alert.alert(
+        'E-mail envoyé',
+        `Un nouveau mot de passe provisoire valable 24 heures a été envoyé à l’adresse associée au matricule ${cleanMatricule}.`,
+        [{ text: 'OK' }]
+      );
+    } catch (err) {
+      Alert.alert(
+        'Erreur inattendue',
+        err?.message || 'Une erreur est survenue lors de la demande.'
+      );
+    } finally {
+      setResetLoading(false);
+    }
+  }
+
+  function handleForgotPassword() {
+    if (loading || resetLoading) return;
+
+    const cleanMatricule = matricule.trim().toUpperCase();
+
+    if (!cleanMatricule) {
+      Alert.alert(
+        'Mot de passe oublié',
+        'Saisissez d’abord votre matricule (ex. FAC001) pour recevoir un mot de passe provisoire par e-mail.',
+        [
+          {
+            text: 'Saisir mon matricule',
+            onPress: () => setFocusedField('matricule'),
+          },
+          { text: 'Fermer', style: 'cancel' },
+        ]
+      );
+      return;
+    }
+
+    Alert.alert(
+      'Réinitialiser le mot de passe',
+      `Envoyer un nouveau mot de passe provisoire (valable 24 heures) par e-mail pour le matricule ${cleanMatricule} ?`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Envoyer par e-mail',
+          onPress: () => triggerPasswordReset(cleanMatricule),
+        },
+      ]
+    );
   }
 
   async function handleLogin() {
@@ -192,6 +288,20 @@ export default function LoginScreen({ onLoginSuccess }) {
             </TouchableOpacity>
           </View>
 
+          {/* Lien Mot de passe oublié */}
+          <View style={styles.forgotRow}>
+            <TouchableOpacity
+              onPress={handleForgotPassword}
+              disabled={loading || resetLoading}
+              activeOpacity={0.7}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+            >
+              <Text style={styles.forgotText}>
+                {resetLoading ? 'Envoi en cours...' : 'Mot de passe oublié ?'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
           {/* Bouton Se connecter */}
           <TouchableOpacity
             style={[styles.button, loading && styles.buttonDisabled]}
@@ -327,6 +437,16 @@ const styles = StyleSheet.create({
   },
   eyeButton: {
     paddingLeft: 8,
+  },
+  forgotRow: {
+    alignItems: 'flex-end',
+    marginTop: -8,
+    marginBottom: 14,
+  },
+  forgotText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#26297D',
   },
   button: {
     backgroundColor: '#26297D',

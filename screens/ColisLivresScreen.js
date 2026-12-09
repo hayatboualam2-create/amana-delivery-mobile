@@ -14,6 +14,7 @@ import {
   Image,
   ScrollView,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -26,6 +27,28 @@ import {
 
 const BUCKET_NAME = 'preuves-photos';
 const MAX_PHOTOS = 3;
+const LIVRES_24H_CACHE_PREFIX = '@amana_livres_24h_v1_';
+
+function isNetworkFailure(err) {
+  const raw = [
+    err?.message,
+    err?.details,
+    err?.hint,
+    typeof err === 'string' ? err : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  return (
+    raw.includes('network request failed') ||
+    raw.includes('fetch failed') ||
+    raw.includes('unknownhostexception') ||
+    raw.includes('unable to resolve host') ||
+    raw.includes('networkerror') ||
+    raw.includes('timed out')
+  );
+}
 
 function formatTempsRestant(dateLimiteIso) {
   const diffMs = new Date(dateLimiteIso).getTime() - Date.now();
@@ -101,6 +124,8 @@ export default function ColisLivresScreen({ facteur, onOfflineUpdated }) {
       return;
     }
 
+    const cacheKey = `${LIVRES_24H_CACHE_PREFIX}${facteurId}`;
+
     try {
       const nowIso = new Date().toISOString();
 
@@ -114,6 +139,28 @@ export default function ColisLivresScreen({ facteur, onOfflineUpdated }) {
       const pendingColisIds = new Set(
         pendingItems.map((p) => String(p.colis_id))
       );
+
+      let cachedOnlineItems = [];
+      try {
+        const cachedRaw = await AsyncStorage.getItem(cacheKey);
+        if (cachedRaw) {
+          const parsed = JSON.parse(cachedRaw);
+          if (Array.isArray(parsed)) {
+            cachedOnlineItems = parsed.filter(
+              (item) =>
+                new Date(item.date_limite_modification).getTime() > Date.now() &&
+                !pendingColisIds.has(String(item.colis_id))
+            );
+          }
+        }
+      } catch {
+        // Ignorer si lecture cache impossible
+      }
+
+      if (cachedOnlineItems.length > 0 || pendingItems.length > 0) {
+        setLivraisons([...pendingItems, ...cachedOnlineItems]);
+        setLoading(false);
+      }
 
       const { data, error } = await supabase
         .from('preuves_livraison')
@@ -150,6 +197,7 @@ export default function ColisLivresScreen({ facteur, onOfflineUpdated }) {
           !pendingColisIds.has(String(item.colis_id))
       );
 
+      await AsyncStorage.setItem(cacheKey, JSON.stringify(validesMoins24h));
       setLivraisons([...pendingItems, ...validesMoins24h]);
     } catch (err) {
       const pendingRaw = await getPendingLivraisons();
@@ -159,12 +207,33 @@ export default function ColisLivresScreen({ facteur, onOfflineUpdated }) {
         )
         .map(mapPendingToLivraison);
 
-      if (pendingItems.length > 0) {
-        setLivraisons(pendingItems);
-      } else {
+      let cachedOnlineItems = [];
+      try {
+        const cachedRaw = await AsyncStorage.getItem(cacheKey);
+        if (cachedRaw) {
+          const parsed = JSON.parse(cachedRaw);
+          if (Array.isArray(parsed)) {
+            const pendingColisIds = new Set(
+              pendingItems.map((p) => String(p.colis_id))
+            );
+            cachedOnlineItems = parsed.filter(
+              (item) =>
+                new Date(item.date_limite_modification).getTime() > Date.now() &&
+                !pendingColisIds.has(String(item.colis_id))
+            );
+          }
+        }
+      } catch {
+        // Ignorer
+      }
+
+      const fallbackList = [...pendingItems, ...cachedOnlineItems];
+      if (fallbackList.length > 0) {
+        setLivraisons(fallbackList);
+      } else if (!isNetworkFailure(err)) {
         Alert.alert(
           'Erreur',
-          err.message || 'Impossible de charger les colis livrés (<24h).'
+          err?.message || 'Impossible de charger les colis livrés (<24h).'
         );
       }
     } finally {
@@ -376,7 +445,7 @@ export default function ColisLivresScreen({ facteur, onOfflineUpdated }) {
     } catch (err) {
       Alert.alert(
         'Erreur modification',
-        err.message || 'Impossible de mettre à jour la preuve.'
+        err?.message || 'Impossible de mettre à jour la preuve.'
       );
     } finally {
       setSaving(false);

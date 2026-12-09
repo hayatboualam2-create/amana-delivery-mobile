@@ -10,8 +10,32 @@ import {
   StatusBar,
   Platform,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { supabase } from '../supabase';
+
+const HISTORIQUE_CACHE_PREFIX = '@amana_historique_v1_';
+
+function isNetworkFailure(err) {
+  const raw = [
+    err?.message,
+    err?.details,
+    err?.hint,
+    typeof err === 'string' ? err : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  return (
+    raw.includes('network request failed') ||
+    raw.includes('fetch failed') ||
+    raw.includes('unknownhostexception') ||
+    raw.includes('unable to resolve host') ||
+    raw.includes('networkerror') ||
+    raw.includes('timed out')
+  );
+}
 
 function formatDateFr(dateIso) {
   if (!dateIso) return '-';
@@ -35,7 +59,11 @@ function getStatutBadgeStyle(statutValidation) {
     case 'REJETE':
       return { bg: '#FEE2E2', text: '#991B1B', label: 'Rejetée' };
     default:
-      return { bg: '#FEF3C7', text: '#92400E', label: statutValidation || 'En attente' };
+      return {
+        bg: '#FEF3C7',
+        text: '#92400E',
+        label: statutValidation || 'En attente',
+      };
   }
 }
 
@@ -54,19 +82,39 @@ export default function HistoriqueScreen({ facteur }) {
       return;
     }
 
+    const cacheKey = `${HISTORIQUE_CACHE_PREFIX}${facteurId}`;
+    let hasCachedData = false;
+
+    try {
+      const cachedRaw = await AsyncStorage.getItem(cacheKey);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw);
+        if (Array.isArray(parsed)) {
+          setHistorique(parsed);
+          hasCachedData = true;
+          setLoading(false);
+        }
+      }
+    } catch {
+      // Ignorer si lecture cache impossible
+    }
+
     try {
       const nowIso = new Date().toISOString();
 
       // 1. Récupérer uniquement les colis du facteur connecté
       const { data: mesColis, error: colisError } = await supabase
         .from('colis')
-        .select('colis_id, code_envoi, destinataire_nom, destinataire_telephone, adresse, statut, facteur_id')
+        .select(
+          'colis_id, code_envoi, destinataire_nom, destinataire_telephone, adresse, statut, facteur_id'
+        )
         .eq('facteur_id', Number(facteurId));
 
       if (colisError) throw colisError;
 
       if (!mesColis || mesColis.length === 0) {
         setHistorique([]);
+        await AsyncStorage.setItem(cacheKey, JSON.stringify([]));
         return;
       }
 
@@ -76,7 +124,9 @@ export default function HistoriqueScreen({ facteur }) {
       // 2. Récupérer les preuves dont le délai de 24h est expiré (lecture seule)
       const { data: preuves, error: preuvesError } = await supabase
         .from('preuves_livraison')
-        .select('preuve_id, colis_id, date_livraison, date_limite_modification, statut_validation')
+        .select(
+          'preuve_id, colis_id, date_livraison, date_limite_modification, statut_validation'
+        )
         .in('colis_id', colisIds)
         .lte('date_limite_modification', nowIso)
         .order('date_livraison', { ascending: false });
@@ -85,6 +135,7 @@ export default function HistoriqueScreen({ facteur }) {
 
       if (!preuves || preuves.length === 0) {
         setHistorique([]);
+        await AsyncStorage.setItem(cacheKey, JSON.stringify([]));
         return;
       }
 
@@ -106,7 +157,9 @@ export default function HistoriqueScreen({ facteur }) {
       });
 
       const resultat = preuves
-        .filter((p) => new Date(p.date_limite_modification).getTime() <= Date.now())
+        .filter(
+          (p) => new Date(p.date_limite_modification).getTime() <= Date.now()
+        )
         .map((p) => ({
           ...p,
           colis: colisMap.get(p.colis_id),
@@ -114,8 +167,14 @@ export default function HistoriqueScreen({ facteur }) {
         }));
 
       setHistorique(resultat);
+      await AsyncStorage.setItem(cacheKey, JSON.stringify(resultat));
     } catch (err) {
-      Alert.alert('Erreur', err.message || "Impossible de charger l'historique.");
+      if (!isNetworkFailure(err) && !hasCachedData) {
+        Alert.alert(
+          'Erreur',
+          err?.message || "Impossible de charger l'historique."
+        );
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -139,13 +198,19 @@ export default function HistoriqueScreen({ facteur }) {
         <View style={styles.cardHeader}>
           <Text style={styles.codeEnvoi}>{colisInfo?.code_envoi}</Text>
           <View style={[styles.badge, { backgroundColor: badge.bg }]}>
-            <Text style={[styles.badgeText, { color: badge.text }]}>{badge.label}</Text>
+            <Text style={[styles.badgeText, { color: badge.text }]}>
+              {badge.label}
+            </Text>
           </View>
         </View>
 
-        <Text style={styles.destinataire}>{colisInfo?.destinataire_nom || 'Destinataire'}</Text>
+        <Text style={styles.destinataire}>
+          {colisInfo?.destinataire_nom || 'Destinataire'}
+        </Text>
         <Text style={styles.adresse}>{colisInfo?.adresse || '-'}</Text>
-        <Text style={styles.dateText}>Livré le : {formatDateFr(item.date_livraison)}</Text>
+        <Text style={styles.dateText}>
+          Livré le : {formatDateFr(item.date_livraison)}
+        </Text>
         <Text style={styles.dateLimiteText}>
           Verrouillé le : {formatDateFr(item.date_limite_modification)}
         </Text>
@@ -159,7 +224,9 @@ export default function HistoriqueScreen({ facteur }) {
 
         <View style={styles.readonlyFooter}>
           <Ionicons name="lock-closed-outline" size={14} color="#64748B" />
-          <Text style={styles.readonlyText}>Lecture seule — Délai de 24h dépassé</Text>
+          <Text style={styles.readonlyText}>
+            Lecture seule — Délai de 24h dépassé
+          </Text>
         </View>
       </View>
     );
@@ -179,7 +246,8 @@ export default function HistoriqueScreen({ facteur }) {
       <View style={styles.header}>
         <Text style={styles.title}>Historique</Text>
         <Text style={styles.subtitle}>
-          Vos livraisons archivées dont le délai de modification de 24h est expiré.
+          Vos livraisons archivées dont le délai de modification de 24h est
+          expiré.
         </Text>
       </View>
 
@@ -203,7 +271,8 @@ export default function HistoriqueScreen({ facteur }) {
             <Ionicons name="archive-outline" size={40} color="#94A3B8" />
             <Text style={styles.emptyTitle}>Aucune livraison archivée</Text>
             <Text style={styles.emptySub}>
-              Les colis livrés depuis plus de 24 heures apparaîtront ici en lecture seule.
+              Les colis livrés depuis plus de 24 heures apparaîtront ici en
+              lecture seule.
             </Text>
           </View>
         }
@@ -223,7 +292,8 @@ const styles = StyleSheet.create({
   loadingText: { marginTop: 10, color: '#475569', fontSize: 14 },
   header: {
     backgroundColor: '#FFFFFF',
-    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 14 : 48,
+    paddingTop:
+      Platform.OS === 'android' ? (StatusBar.currentHeight || 24) + 14 : 48,
     paddingHorizontal: 16,
     paddingBottom: 16,
     borderBottomWidth: 1,
@@ -274,7 +344,12 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   readonlyText: { fontSize: 12, color: '#64748B', fontWeight: '600' },
-  emptyBox: { alignItems: 'center', paddingVertical: 50, paddingHorizontal: 24, gap: 8 },
+  emptyBox: {
+    alignItems: 'center',
+    paddingVertical: 50,
+    paddingHorizontal: 24,
+    gap: 8,
+  },
   emptyTitle: { fontSize: 16, fontWeight: '700', color: '#334155' },
   emptySub: { fontSize: 13, color: '#64748B', textAlign: 'center' },
 });
