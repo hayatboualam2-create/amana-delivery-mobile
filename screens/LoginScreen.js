@@ -28,19 +28,19 @@ export default function LoginScreen({ onLoginSuccess }) {
   // Récupère l'identifiant unique du téléphone
   async function getDeviceId() {
     if (Platform.OS === 'android') {
-      return Application.getAndroidId();
+      return Application.getAndroidId() || 'unknown-android-device';
     }
 
     if (Platform.OS === 'ios') {
       const iosId = await Application.getIosIdForVendorAsync();
-      return iosId;
+      return iosId || 'unknown-ios-device';
     }
 
     return 'unknown-device';
   }
 
   async function handleLogin() {
-    const cleanMatricule = matricule.trim();
+    const cleanMatricule = matricule.trim().toUpperCase();
     const cleanPassword = password.trim();
 
     if (!cleanMatricule || !cleanPassword) {
@@ -56,66 +56,34 @@ export default function LoginScreen({ onLoginSuccess }) {
     try {
       const currentDeviceId = await getDeviceId();
 
-      // 1. Recherche du facteur par matricule
-      const { data: rows, error } = await supabase
-        .from('facteurs')
-        .select('*')
-        .ilike('matricule', cleanMatricule);
+      // Authentification sécurisée via RPC PostgreSQL (hash bcrypt + contrôle device_id côté serveur)
+      const { data: result, error } = await supabase.rpc('login_facteur', {
+        p_matricule: cleanMatricule,
+        p_password: cleanPassword,
+        p_device_id: currentDeviceId,
+      });
 
       if (error) {
         Alert.alert('Erreur Supabase', error.message);
         return;
       }
 
-      const facteur = rows && rows.length > 0 ? rows[0] : null;
-
-      if (!facteur) {
+      if (!result || !result.ok || !result.facteur) {
         Alert.alert(
           'Connexion refusée',
-          `Aucun facteur trouvé pour le matricule "${cleanMatricule}".`
+          result?.message || 'Matricule ou mot de passe incorrect.'
         );
         return;
       }
 
-      // 2. Vérification du mot de passe
-      if (facteur.password !== cleanPassword) {
-        Alert.alert('Connexion refusée', 'Mot de passe incorrect.');
-        return;
-      }
-
-      // 3. Vérification / liaison du device_id
-      let updatedFacteur = facteur;
-
-      if (!facteur.device_id) {
-        const { data: linkedData, error: updateError } = await supabase
-          .from('facteurs')
-          .update({ device_id: currentDeviceId })
-          .eq('facteur_id', facteur.facteur_id)
-          .select()
-          .single();
-
-        if (updateError) {
-          Alert.alert('Erreur', "Impossible d'associer cet appareil au compte.");
-          return;
-        }
-
-        updatedFacteur = linkedData;
-      } else if (facteur.device_id !== currentDeviceId) {
-        Alert.alert(
-          'Appareil non autorisé',
-          'Ce matricule est déjà lié à un autre téléphone.'
-        );
-        return;
-      }
-
-      // 4. Sauvegarde locale de la session facteur
+      // Sauvegarde locale de la session facteur (sans aucun mot de passe)
       await AsyncStorage.setItem(
         'facteur_session',
-        JSON.stringify(updatedFacteur)
+        JSON.stringify(result.facteur)
       );
 
       if (onLoginSuccess) {
-        onLoginSuccess(updatedFacteur);
+        onLoginSuccess(result.facteur);
       }
     } catch (err) {
       Alert.alert(
